@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live subtitles</title>
+<style>
+@font-face{font-family:Manrope;src:url(fonts/Manrope-latin.woff2) format("woff2");font-weight:200 800;font-display:block}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:Manrope,system-ui,sans-serif}
+body.idle{cursor:none}
+#stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform-origin:center;
+  background:#F4F1F6 url(background.png) center/cover no-repeat;
+  --size:62px;--lines:3;--lh:1.28;--top:44px}
+.roll{position:absolute;left:120px;right:120px;overflow:hidden;transition:opacity .4s}
+.roll>div{transition:transform .22s ease-out;will-change:transform}
+#frBox{top:var(--top);height:calc(var(--size)*var(--lh)*var(--lines))}
+#fr{font:600 var(--size)/var(--lh) Manrope,system-ui,sans-serif;color:#1D2230;letter-spacing:-.4px}
+#enBox{top:calc(var(--top) + var(--size)*var(--lh)*var(--lines) + 8px);height:40px}
+#en{font:500 30px/40px Manrope,system-ui,sans-serif;color:#574FA8}
+#dot{position:absolute;right:18px;top:18px;width:10px;height:10px;border-radius:50%;background:#9aa0ad;opacity:.8}
+#dot.live{background:#2e9e62}#dot.wait{background:#e0a100}#dot.bad{background:#d43c3c}
+
+#panel{position:fixed;left:0;right:0;bottom:0;padding:14px 20px 16px;background:rgba(20,22,32,.94);color:#fff;
+  font:500 14px/1.3 Manrope,system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;
+  transition:transform .25s,opacity .25s;z-index:5}
+body.idle #panel{transform:translateY(100%);opacity:0;pointer-events:none}
+#panel label{display:flex;align-items:center;gap:6px;color:#c9cbd6}
+#panel select,#panel button,#panel input[type=password]{font:inherit;color:#fff;background:#2d3040;border:1px solid #474b5e;border-radius:6px;padding:7px 10px}
+#panel button{cursor:pointer}
+#panel button.primary{background:#574FA8;border-color:#7a72cf;font-weight:700;padding:7px 22px}
+#panel button.primary.on{background:#a8324a;border-color:#d0607a}
+#status{flex-basis:100%;color:#e7e8ee;min-height:18px}
+#status.bad{color:#ff9a9a}
+#meter{width:120px;height:8px;background:#2d3040;border-radius:4px;overflow:hidden}
+#meter i{display:block;height:100%;width:0;background:#2e9e62}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="roll" id="frBox"><div id="fr" lang="fr"></div></div>
+  <div class="roll" id="enBox"><div id="en" lang="en"></div></div>
+  <div id="dot"></div>
+</div>
+
+<div id="panel">
+  <button class="primary" id="start">Start</button>
+  <label>Engine
+    <select id="engine">
+      <option value="openai">OpenAI live translation</option>
+      <option value="chrome">Chrome built-in (no key)</option>
+    </select>
+  </label>
+  <label>Microphone <select id="mic"></select></label>
+  <label>Sound
+    <select id="noise">
+      <option value="far_field">Laptop or room microphone</option>
+      <option value="near_field">Handheld mic or sound desk</option>
+    </select>
+  </label>
+  <label>Text <button id="smaller">A−</button><button id="bigger">A+</button></label>
+  <label>Lines <select id="lines"><option>2</option><option>3</option><option>4</option></select></label>
+  <label><input type="checkbox" id="english"> English line</label>
+  <button id="demo">Test text</button>
+  <button id="clear">Clear</button>
+  <button id="full">Full screen</button>
+  <button id="save">Save transcript</button>
+  <span id="meter" title="Microphone level"><i></i></span>
+  <div id="status">Choose the engine and the microphone, then press Start. Keys: F full screen, C clear, + and − text size.</div>
+</div>
+
+<script>
+"use strict";
+// ---------- settings ----------
+// Spoken terms the engines tend to write wrongly. [pattern, replacement], applied to the text on screen.
+const TERMS = [
+  [/\bam[\s-]?co\b/gi, "AMCO"],
+  [/\ba\.?m\.?s\.?f\b\.?/gi, "AMSF"],
+];
+const TARGET = "fr";
+const SILENCE_CLEAR_MS = 7000;     // captions fade after this long without new words
+const QS = new URLSearchParams(location.search);
+// Open a fresh OpenAI session at the next pause after this age. Rehearse it with ?rotate=2 (minutes).
+const ROTATE_AFTER_MS = (Number(QS.get("rotate")) || 40) * 60e3;
+const ROTATE_FORCE_MS = ROTATE_AFTER_MS + 12 * 60e3; // or at this age whatever happens
+// Backtest: ?replay=recordings/<name>.webm plays a saved recording in place of the microphone (OpenAI engine).
+const REPLAY = QS.get("replay");
+const $ = (id) => document.getElementById(id);
+const stage = $("stage");
+const cfg = Object.assign(
+  { engine: "openai", mic: "", noise: "far_field", size: 62, lines: 3, english: false },
+  JSON.parse(localStorage.getItem("subtitles.cfg") || "{}")
+);
+const saveCfg = () => localStorage.setItem("subtitles.cfg", JSON.stringify(cfg));
+const fix = (t) => TERMS.reduce((s, [re, to]) => s.replace(re, to), t);
+
+// ---------- stage scaling ----------
+function fit() {
+  const s = Math.min(innerWidth / 1920, innerHeight / 1080);
+  stage.style.transform = `translate(-50%,-50%) scale(${s})`;
+}
+addEventListener("resize", fit); fit();
+
+// ---------- rolling caption boxes ----------
+function roller(box, inner) {
+  return {
+    set(text) { inner.textContent = text; this.layout(); },
+    layout(jump) {
+      const off = Math.max(0, inner.offsetHeight - box.clientHeight);
+      if (jump) { inner.style.transition = "none"; }
+      inner.style.transform = `translateY(${-off}px)`;
+      if (jump) { void inner.offsetHeight; inner.style.transition = ""; }
+    },
+  };
+}
+const frRoll = roller($("frBox"), $("fr"));
+const enRoll = roller($("enBox"), $("en"));
+
+// Text model: "done" text never changes again, "live" text is the current guess (Chrome engine).
+const cap = { fr: "", frLive: "", en: "", enLive: "" };
+const log = [];                    // transcript for "Save transcript"
+let lastTextAt = 0, cleared = true;
+
+function trim(s, jumpRoll) {       // keep the DOM small during a long panel
+  if (s.length < 12000) return s;
+  const cut = s.indexOf(" ", s.length - 2000);
+  jumpRoll.pending = true;
+  return cut > 0 ? s.slice(cut + 1) : s;
+}
+function render() {
+  cap.fr = trim(cap.fr, frRoll); cap.en = trim(cap.en, enRoll);
+  const fr = fix((cap.fr + " " + cap.frLive).replace(/\s+/g, " ").trim());
+  const en = fix((cap.en + " " + cap.enLive).replace(/\s+/g, " ").trim());
+  $("frBox").style.opacity = 1; $("enBox").style.opacity = cfg.english ? 1 : 0;
+  $("fr").textContent = fr; frRoll.layout(frRoll.pending); frRoll.pending = false;
+  $("en").textContent = en; enRoll.layout(enRoll.pending); enRoll.pending = false;
+}
+function touched() { lastTextAt = performance.now(); cleared = false; }
+function addFr(delta) { if (!delta) return; cap.fr += delta; logAdd("fr", delta); touched(); render(); }
+function addEn(delta) { if (!delta) return; cap.en += delta; logAdd("en", delta); touched(); render(); }
+function clearCaptions() {
+  cap.fr = cap.frLive = cap.en = cap.enLive = ""; cleared = true; segs = []; liveEpoch++;
+  frRoll.pending = enRoll.pending = true; render();
+}
+function logAdd(lang, delta) {
+  const last = log.slice(-2).reverse().find((l) => l.lang === lang);   // French and English arrive interleaved
+  if (last && Date.now() - last.t < 4000) { last.text += delta; last.t = Date.now(); }
+  else log.push({ lang, at: new Date().toLocaleTimeString("fr-FR"), t: Date.now(), text: delta });
+}
+setInterval(() => {
+  if (!cleared && performance.now() - lastTextAt > SILENCE_CLEAR_MS) {
+    $("frBox").style.opacity = 0; $("enBox").style.opacity = 0; cleared = true;
+    setTimeout(() => { if (cleared) clearCaptions(), ($("frBox").style.opacity = 0); }, 450);
+  }
+}, 500);
+
+// ---------- status ----------
+let running = false;
+function status(text, kind) {
+  $("status").textContent = text; $("status").className = kind === "bad" ? "bad" : "";
+  $("dot").className = kind || "";
+  console.log("[subtitles]", text);
+}
+
+// ---------- microphone ----------
+let micStream = null, audioCtx = null, analyser = null, level = 0;
+async function listMics() {
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+  $("mic").innerHTML = "";
+  for (const d of devices) {
+    const o = document.createElement("option");
+    o.value = d.deviceId; o.textContent = d.label || "Microphone"; $("mic").append(o);
+  }
+  if ([...$("mic").options].some((o) => o.value === cfg.mic)) $("mic").value = cfg.mic;
+}
+async function openMic() {
+  closeMic();
+  if (REPLAY) {
+    const r = await fetch(REPLAY);
+    if (!r.ok) throw fatal(`Recording not found: ${REPLAY}`);
+    audioCtx = new AudioContext();
+    const src = audioCtx.createBufferSource(), out = audioCtx.createMediaStreamDestination();
+    src.buffer = await audioCtx.decodeAudioData(await r.arrayBuffer());
+    analyser = audioCtx.createAnalyser(); analyser.fftSize = 1024;
+    src.connect(out); src.connect(analyser);
+    src.onended = () => { if (running) setTimeout(() => { if (running) { stop(true); status("Replay finished."); } }, 6000); };
+    src.start(audioCtx.currentTime + 2);       // leave time for the session to open
+    micStream = out.stream;
+    return;
+  }
+  const desk = cfg.noise === "near_field";
+  const audio = { echoCancellation: false, noiseSuppression: !desk, autoGainControl: true, channelCount: 1 };
+  if (cfg.mic) audio.deviceId = { exact: cfg.mic };
+  try { micStream = await navigator.mediaDevices.getUserMedia({ audio }); }
+  catch (e) {
+    if (!cfg.mic) throw e;
+    delete audio.deviceId; micStream = await navigator.mediaDevices.getUserMedia({ audio });
+  }
+  await listMics();
+  audioCtx = new AudioContext();
+  analyser = audioCtx.createAnalyser(); analyser.fftSize = 1024;
+  audioCtx.createMediaStreamSource(micStream).connect(analyser);
+  micStream.getAudioTracks()[0].addEventListener("ended", () => {
+    if (running) { status("The microphone was disconnected. Reopening it…", "wait"); restart(); }
+  });
+  startRecording();
+}
+// ---------- recording: the microphone audio goes to recordings/ next to server.mjs, for backtests ----------
+let recorder = null;
+const transcriptText = (from = 0) =>
+  log.slice(from).map((l) => `[${l.at}] ${l.lang.toUpperCase()}  ${fix(l.text.replace(/\s+/g, " ").trim())}`).join("\n");
+function startRecording() {
+  if (!window.MediaRecorder) return;
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  const name = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}-${cfg.engine}`;
+  const url = `/record?name=${name}`, logFrom = log.length;
+  const track = micStream.getAudioTracks()[0];
+  const head = `Microphone: ${track.label}\nSettings: ${JSON.stringify(track.getSettings())}\nEngine: ${cfg.engine}, sound: ${cfg.noise}\n\n`;
+  let queue = Promise.resolve(), ok = true;      // pieces go one after the other, in order
+  const post = (u, body) => (queue = queue.then(async () => {
+    if (!ok) return;
+    try { if (!(await fetch(u, { method: "POST", body })).ok) throw new Error("refused"); }
+    catch (e) { ok = false; console.warn("[subtitles] recording stopped: the server did not accept the audio", e); }
+  }));
+  try {
+    const r = new MediaRecorder(micStream, { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 64000 });
+    r.ondataavailable = (e) => { if (e.data.size) post(url, e.data); };
+    r.onstop = () => post(url + "&kind=txt", head + (transcriptText(logFrom) || "(no text was produced)"));
+    r.start(2000);
+    post(url + "&kind=txt", head + "(still running)");
+    recorder = r;
+    console.log("[subtitles] recording to recordings/" + name + ".webm");
+  } catch (e) { console.warn("[subtitles] recording is not available", e); }
+}
+function closeMic() {
+  try { if (recorder?.state !== "inactive") recorder?.stop(); } catch {} recorder = null;
+  micStream?.getTracks().forEach((t) => t.stop()); micStream = null;
+  audioCtx?.close().catch(() => {}); audioCtx = analyser = null;
+}
+const buf = new Float32Array(1024);
+setInterval(() => {
+  if (!analyser) { level = 0; $("meter").firstElementChild.style.width = "0"; return; }
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0; for (const v of buf) sum += v * v;
+  level = Math.sqrt(sum / buf.length);
+  $("meter").firstElementChild.style.width = Math.min(100, level * 600) + "%";
+  watchdog();
+}, 100);
+
+// ---------- engine A: OpenAI gpt-realtime-translate over WebRTC ----------
+let active = null, standby = null, retry = 0, speechNoText = 0, lastReconnect = 0;
+function conn() {
+  const c = { pc: null, dc: null, ready: false, dead: false, born: performance.now(), lastDelta: performance.now() };
+  c.close = () => { c.dead = true; try { c.dc?.close(); } catch {} try { c.pc?.close(); } catch {} };
+  c.fail = (why) => { if (c.dead) return; c.close(); onConnLost(c, why); };
+  c.open = async () => {
+    const r = await fetch("/session", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: TARGET, noise: cfg.noise, english: true }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.value) {
+      const err = new Error(j?.error?.message || `The server answered ${r.status}`);
+      err.fatal = r.status === 400 || r.status === 401 || r.status === 403; throw err;
+    }
+    const pc = (c.pc = new RTCPeerConnection());
+    pc.addTrack(micStream.getAudioTracks()[0], micStream);
+    pc.ontrack = () => {};                       // translated speech arrives here; the room hears the original
+    const dc = (c.dc = pc.createDataChannel("oai-events"));
+    dc.onopen = () => { c.ready = true; onConnReady(c); };
+    dc.onclose = () => c.fail("the channel closed");
+    dc.onmessage = ({ data }) => {
+      let ev; try { ev = JSON.parse(data); } catch { return; }
+      if (ev.type === "session.output_transcript.delta") { c.lastDelta = performance.now(); if (c === active) { speechNoText = 0; addFr(ev.delta); } }
+      else if (ev.type === "session.input_transcript.delta") { if (c === active) addEn(ev.delta); }
+      else if (ev.type === "session.closed") c.fail("the session closed");
+      else if (ev.type === "error") {
+        console.warn("[subtitles] OpenAI error", ev.error);
+        if (/expired|session/i.test(ev.error?.code || "")) c.fail(ev.error.code);
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") c.fail("the connection dropped");
+      if (pc.connectionState === "disconnected") setTimeout(() => { if (pc.connectionState === "disconnected") c.fail("the connection dropped"); }, 4000);
+    };
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const ans = await fetch("https://api.openai.com/v1/realtime/translations/calls", {
+      method: "POST", headers: { Authorization: `Bearer ${j.value}`, "Content-Type": "application/sdp" }, body: offer.sdp,
+    });
+    if (!ans.ok) throw new Error((await ans.text()).slice(0, 300));
+    await pc.setRemoteDescription({ type: "answer", sdp: await ans.text() });
+  };
+  return c;
+}
+function onConnReady(c) {
+  if (!running || cfg.engine !== "openai") return c.close();
+  let note = "";
+  if (c === standby) { const old = active; active = c; standby = null; old?.close(); note = ` Session renewed at ${new Date().toLocaleTimeString("fr-FR")}.`; }
+  retry = 0; speechNoText = 0;
+  status("Live: English speech to French subtitles (OpenAI)." + note, "live");
+}
+function onConnLost(c, why) {
+  if (c === standby) { standby = null; return; }
+  if (c !== active || !running) return;
+  active = null;
+  if (standby?.ready) { active = standby; standby = null; return; }
+  status(`Reconnecting (${why})…`, "wait");
+  connectOpenAI();
+}
+async function connectOpenAI() {
+  if (!running || cfg.engine !== "openai") return;
+  const c = conn(); active = c; lastReconnect = performance.now();
+  try { await c.open(); }
+  catch (e) {
+    c.close();
+    if (active === c) active = null;
+    if (e.fatal) { status(e.message, "bad"); return stop(true); }
+    const wait = Math.min(8000, 1000 * 2 ** retry++);
+    status(`Connection failed (${e.message}). Next try in ${wait / 1000} s.`, "wait");
+    setTimeout(() => { if (running && !active) connectOpenAI(); }, wait);
+  }
+}
+function rotateIfDue() {
+  if (!active?.ready || standby || cfg.engine !== "openai") return;
+  const age = performance.now() - active.born, quiet = performance.now() - active.lastDelta;
+  if ((age > ROTATE_AFTER_MS && quiet > 2500) || age > ROTATE_FORCE_MS) {
+    const c = conn(); standby = c;
+    c.open().catch((e) => { console.warn("[subtitles] rotation failed", e); c.close(); if (standby === c) standby = null; active.born = performance.now() - ROTATE_AFTER_MS + 60e3; });
+  }
+}
+// If people are clearly speaking and no text arrives for a long time, open a new session.
+function watchdog() {
+  if (!running || cfg.engine !== "openai" || !active?.ready) return;
+  rotateIfDue();
+  if (level > 0.03) speechNoText += 100;
+  if (speechNoText > 25000 && performance.now() - lastReconnect > 60000) {
+    speechNoText = 0; const old = active; active = null; old.close();
+    status("No text for a while. Reconnecting…", "wait"); connectOpenAI();
+  }
+}
+
+// ---------- engine B: Chrome speech recognition + Chrome on-device translation ----------
+let rec = null, translator = null, segs = [], wantLive = "", doneLive = null, pumping = false, liveEpoch = 0;
+// Runs straight from the Start click, before the microphone prompt: Chrome only downloads the model on a click.
+async function prepareChrome() {
+  if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) throw fatal("This browser has no speech recognition. Open the page in Google Chrome.");
+  if (!("Translator" in self)) throw fatal("Chrome's built-in translation is missing. Update Google Chrome, then reload.");
+  status("Preparing the French translation model…", "wait");
+  try {
+    translator = await Translator.create({
+      sourceLanguage: "en", targetLanguage: TARGET,
+      monitor(m) { m.addEventListener("downloadprogress", (e) => status(`Downloading the French model: ${Math.round(e.loaded * 100)} %`, "wait")); },
+    });
+  } catch (e) {
+    throw fatal(`Chrome could not load its French translation model (${e.message}). Check the internet connection, then press Start again.`);
+  }
+}
+function startChrome() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  segs = []; wantLive = ""; doneLive = null;
+  rec = new SR();
+  rec.lang = "en-US"; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+  rec.onstart = () => status("Live: English speech to French subtitles (Chrome).", "live");
+  rec.onresult = (e) => {
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) finalSegment(r[0].transcript.trim()); else interim += r[0].transcript;
+    }
+    cap.enLive = interim; wantLive = interim.trim(); touched(); render(); pump();
+  };
+  rec.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") { status("Chrome refused the microphone. Allow it in the address bar, then press Start.", "bad"); stop(true); }
+    else console.warn("[subtitles] speech recognition:", e.error);
+  };
+  rec.onend = () => { if (running && cfg.engine === "chrome") setTimeout(() => { try { rec.start(); } catch {} }, 150); };
+  rec.start();
+}
+function fatal(msg) { const e = new Error(msg); e.fatal = true; return e; }
+function finalSegment(en) {
+  if (!en) return;
+  const seg = { fr: cap.frLive };          // show the last guess until the final translation lands
+  segs.push(seg); if (segs.length > 60) segs.splice(0, 40);
+  cap.en += " " + en; logAdd("en", en + " ");
+  cap.frLive = ""; doneLive = null; liveEpoch++; paintChrome();
+  translator.translate(fix(en)).then((fr) => { seg.fr = fr; logAdd("fr", fr + " "); if (segs.includes(seg)) paintChrome(); }).catch((e) => console.warn(e));
+}
+function paintChrome() { cap.fr = segs.map((s) => s.fr).join(" "); touched(); render(); }
+async function pump() {                      // translate the newest guess only; skip the ones in between
+  if (pumping) return; pumping = true;
+  try {
+    while (running && translator && wantLive !== doneLive) {
+      const t = wantLive, epoch = liveEpoch;
+      const fr = t ? await translator.translate(fix(t)) : "";
+      doneLive = t;
+      if (epoch === liveEpoch) { cap.frLive = fr; render(); }   // a guess that became final is dropped
+    }
+  } catch (e) { console.warn("[subtitles] translation:", e); }
+  pumping = false;
+}
+
+// ---------- demo text (checks size and legibility on the projector) ----------
+let demoTimer = null;
+const DEMO_FR = "Bonsoir à toutes et à tous, et bienvenue à MonacoTech. Ce soir, nous parlons de l'intelligence artificielle dans la banque privée, telle qu'elle fonctionne vraiment au quotidien. Nos trois invités vont partager ce qui tourne aujourd'hui dans leurs équipes, comment ils mesurent les résultats, et qui reste responsable quand un agent prend une décision. ";
+const DEMO_EN = "Good evening everyone, and welcome to MonacoTech. Tonight we talk about artificial intelligence in private banking, as it really works day to day. Our three guests will share what runs today in their teams, how they measure results, and who stays accountable when an agent makes a decision. ";
+function demo() {
+  stop(); clearCaptions();
+  const fr = DEMO_FR.split(/(?<= )/), en = DEMO_EN.split(/(?<= )/); let i = 0;
+  status("Test text is running. Press Start for the real thing.", "wait");
+  demoTimer = setInterval(() => {
+    if (i >= fr.length) { clearInterval(demoTimer); demoTimer = null; return; }
+    addFr(fr[i]); if (en[i]) addEn(en[i]); i++;
+  }, 280);
+}
+
+// ---------- start / stop ----------
+let wake = null;
+async function keepAwake() { try { wake = await navigator.wakeLock?.request("screen"); } catch {} }
+document.addEventListener("visibilitychange", () => { if (running && document.visibilityState === "visible") keepAwake(); });
+
+async function start() {
+  if (demoTimer) { clearInterval(demoTimer); demoTimer = null; }
+  running = true; $("start").textContent = "Stop"; $("start").classList.add("on");
+  clearCaptions(); keepAwake();
+  try {
+    if (cfg.engine === "chrome") await prepareChrome();
+    status("Opening the microphone…", "wait");
+    await openMic();
+    if (cfg.engine === "openai") { status("Connecting to OpenAI…", "wait"); retry = 0; await connectOpenAI(); }
+    else startChrome();
+  } catch (e) {
+    const msg = e.fatal ? e.message : e.name === "NotAllowedError" ? "Chrome refused the microphone. Allow it in the address bar, then press Start."
+      : e.name === "NotFoundError" ? "No microphone found. Plug one in or choose another, then press Start." : e.message;
+    status(msg, "bad"); stop(true);
+  }
+}
+function stop(keepStatus) {
+  running = false; $("start").textContent = "Start"; $("start").classList.remove("on");
+  active?.close(); standby?.close(); active = standby = null;
+  try { rec && (rec.onend = null, rec.abort()); } catch {} rec = null;
+  try { translator?.destroy?.(); } catch {} translator = null;
+  closeMic(); wake?.release?.().catch(() => {}); wake = null;
+  if (!keepStatus) status("Stopped.");
+}
+async function restart() { const was = running; stop(true); if (was) { await new Promise((r) => setTimeout(r, 800)); start(); } }
+
+// ---------- controls ----------
+function applyLook() {
+  stage.style.setProperty("--size", cfg.size + "px"); stage.style.setProperty("--lines", cfg.lines);
+  $("lines").value = cfg.lines; $("english").checked = cfg.english; $("engine").value = cfg.engine; $("noise").value = cfg.noise;
+  render();
+}
+$("start").onclick = () => (running ? stop() : start());
+$("engine").onchange = (e) => { cfg.engine = e.target.value; saveCfg(); if (running) restart(); };
+$("noise").onchange = (e) => { cfg.noise = e.target.value; saveCfg(); if (running) restart(); };
+$("mic").onchange = (e) => { cfg.mic = e.target.value; saveCfg(); if (running) restart(); };
+$("lines").onchange = (e) => { cfg.lines = +e.target.value; saveCfg(); applyLook(); };
+$("english").onchange = (e) => { cfg.english = e.target.checked; saveCfg(); applyLook(); };
+const resize = (d) => { cfg.size = Math.max(36, Math.min(96, cfg.size + d)); saveCfg(); applyLook(); };
+$("smaller").onclick = () => resize(-4); $("bigger").onclick = () => resize(4);
+$("demo").onclick = demo; $("clear").onclick = clearCaptions;
+const fullscreen = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
+$("full").onclick = fullscreen;
+$("save").onclick = () => {
+  const text = transcriptText();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.download = `panel-transcript-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.txt`; a.click();
+};
+addEventListener("keydown", (e) => {
+  if (e.target.matches("input,select")) return;
+  if (e.key === "f" || e.key === "F") fullscreen();
+  if (e.key === "c" || e.key === "C") clearCaptions();
+  if (e.key === "+" || e.key === "=") resize(4);
+  if (e.key === "-") resize(-4);
+});
+let idleTimer = null;
+function wakePanel() {
+  document.body.classList.remove("idle"); clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    // Stay visible while the mouse rests on the bar or a dropdown is in use.
+    if ($("panel").matches(":hover") || document.activeElement?.matches("#panel select")) return wakePanel();
+    document.body.classList.add("idle");
+  }, 3500);
+}
+addEventListener("mousemove", wakePanel); addEventListener("keydown", wakePanel);
+$("panel").addEventListener("change", (e) => e.target.blur?.());
+wakePanel();
+
+applyLook();
+navigator.mediaDevices?.addEventListener?.("devicechange", () => listMics().catch(() => {}));
+listMics().catch(() => {});
+fetch("/status").then((r) => r.json()).then((s) => {
+  if (!s.openai && cfg.engine === "openai")
+    status("No OpenAI key yet: paste it into openai-key.txt next to server.mjs, or choose the Chrome engine.", "wait");
+}).catch(() => {
+  $("engine").value = cfg.engine = "chrome";
+  status("The local server is not running, so only the Chrome engine works. Start it by double-clicking start.command.");
+});
+document.fonts.ready.then(() => { applyLook(); if (new URLSearchParams(location.search).has("demo")) { demo(); wakePanel(); } });
+window.__subtitles = { addFr, addEn, clearCaptions, cap, cfg };
+</script>
+</body>
+</html>

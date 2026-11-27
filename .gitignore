@@ -1,0 +1,13 @@
+# Secrets: the OpenAI API key lives in one of these, never in the repo
+.env
+.env.*
+openai-key.txt
+
+# Microphone recordings and transcripts of real meetings
+recordings/
+
+# Event slide (people's photos and partner logos); supply your own
+background.png
+
+.DS_Store
+node_modules/
